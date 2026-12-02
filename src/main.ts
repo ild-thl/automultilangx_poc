@@ -34,6 +34,7 @@ document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
             <span class="drop-subtitle">oder <span class="browse-link">Datei auswählen</span></span>
             <span class="file-hint">JPG, PNG, WEBP · max. 20 MB</span>
           </label>
+          <button class="secondary-button" id="generate-open-button" type="button" disabled><span aria-hidden="true">✨</span> Bild mit KI generieren</button>
 
           <div class="preview-card" id="preview-card" hidden>
             <img id="image-preview" alt="Vorschau des ausgewählten Bildes">
@@ -164,6 +165,11 @@ document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
           </div>
         </div>
 
+        <figure class="generated-card" id="generated-card" hidden>
+          <img id="generated-image" alt="Mit KI generiertes Bild">
+          <figcaption id="generated-caption"></figcaption>
+        </figure>
+
         <div class="progress-wrap" id="progress-wrap" hidden>
           <div class="progress-label"><span id="progress-status">Bereit zum Erkennen</span><span id="progress-percent">0%</span></div>
           <div class="progress-track"><div class="progress-bar" id="progress-bar"></div></div>
@@ -176,6 +182,20 @@ document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
         </div>
       </section>
     </section>
+
+    <dialog class="generate-dialog" id="generate-dialog" aria-labelledby="generate-title">
+      <form id="generate-form">
+        <h2 id="generate-title">Bild mit KI generieren</h2>
+        <label for="generate-prompt">Beschreibe das Bild, das generiert werden soll</label>
+        <textarea id="generate-prompt" maxlength="1000" required placeholder="z. B. Ein handgeschriebener Einkaufszettel auf einem Küchentisch"></textarea>
+        <p class="generate-error" id="generate-error" role="alert" hidden></p>
+        <div class="generate-actions">
+          <button class="text-button" id="generate-cancel" type="button">Abbrechen</button>
+          <button class="primary-button" id="generate-submit" type="submit">Generieren</button>
+        </div>
+        <p class="privacy-note">Der Prompt wird über den lokalen API-Server an Eden AI gesendet.</p>
+      </form>
+    </dialog>
 
     <footer class="page-footer"><span>LESER / OCR</span><span>Deine Dateien bleiben auf deinem Gerät.</span></footer>
   </main>
@@ -198,6 +218,23 @@ const recordingActiveBar = document.querySelector<HTMLDivElement>('#recording-ac
 const recordingTimer = document.querySelector<HTMLSpanElement>('#recording-timer')!
 const recordStopButton = document.querySelector<HTMLButtonElement>('#record-stop-button')!
 const recordCancelButton = document.querySelector<HTMLButtonElement>('#record-cancel-button')!
+
+const generateOpenButton = document.querySelector<HTMLButtonElement>('#generate-open-button')!
+const generateDialog = document.querySelector<HTMLDialogElement>('#generate-dialog')!
+const generateForm = document.querySelector<HTMLFormElement>('#generate-form')!
+const generatePrompt = document.querySelector<HTMLTextAreaElement>('#generate-prompt')!
+const generateError = document.querySelector<HTMLParagraphElement>('#generate-error')!
+const generateCancelButton = document.querySelector<HTMLButtonElement>('#generate-cancel')!
+const generateSubmitButton = document.querySelector<HTMLButtonElement>('#generate-submit')!
+const generatedCard = document.querySelector<HTMLElement>('#generated-card')!
+const generatedImage = document.querySelector<HTMLImageElement>('#generated-image')!
+const generatedCaption = document.querySelector<HTMLElement>('#generated-caption')!
+
+const GENERATED_EXTENSIONS: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+}
 
 const TESSERACT_LANG: Record<string, string> = {
   auto: 'deu+eng+rus+ara',
@@ -273,6 +310,7 @@ let previewUrl: string | null = null
 let audioUrl: string | null = null
 let selectedMode: 'image' | 'audio' = 'image'
 let isRecognizing = false
+let generatedUrl: string | null = null
 
 function setFile(file: File | undefined) {
   if (!file) return
@@ -286,11 +324,13 @@ function setFile(file: File | undefined) {
   }
 
   if (previewUrl) URL.revokeObjectURL(previewUrl)
+  hideGeneratedImage()
   selectedFile = file
   previewUrl = URL.createObjectURL(file)
   imagePreview.src = previewUrl
   fileName.textContent = file.name
   dropzone.hidden = true
+  generateOpenButton.hidden = true
   previewCard.hidden = false
   recognizeButton.disabled = false
   resetButton.disabled = false
@@ -533,6 +573,51 @@ function cancelRecording() {
   recordingActiveBar.hidden = true
 }
 
+function setImageGenerationAvailability(available: boolean) {
+  generateOpenButton.disabled = !available
+  generateOpenButton.title = available ? '' : 'Bildgenerierung ist nicht konfiguriert (EDENAI_API_KEY fehlt).'
+}
+
+function hideGeneratedImage() {
+  if (generatedUrl) URL.revokeObjectURL(generatedUrl)
+  generatedUrl = null
+  generatedImage.removeAttribute('src')
+  generatedCaption.textContent = ''
+  generatedCard.hidden = true
+}
+
+function showGeneratedImage(file: File, prompt: string) {
+  if (generatedUrl) URL.revokeObjectURL(generatedUrl)
+  generatedUrl = URL.createObjectURL(file)
+  generatedImage.src = generatedUrl
+  generatedCaption.textContent = `KI-generiert · ${prompt}`
+  generatedCaption.title = prompt
+  generatedCard.hidden = false
+}
+
+async function requestGeneratedImage(prompt: string): Promise<File> {
+  const response = await fetch('/api/generate-image', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt }),
+  })
+  if (!response.ok) {
+    const result = (await response.json().catch(() => ({}))) as { detail?: string }
+    throw new Error(result.detail || 'Das Bild konnte nicht generiert werden.')
+  }
+  const blob = await response.blob()
+  const extension = GENERATED_EXTENSIONS[blob.type]
+  if (!extension) throw new Error('Das generierte Bildformat wird nicht unterstützt.')
+  return new File([blob], `ki-bild.${extension}`, { type: blob.type })
+}
+
+function openGenerateDialog() {
+  if (isRecognizing || generateOpenButton.disabled) return
+  generateError.hidden = true
+  generateDialog.showModal()
+  generatePrompt.focus()
+}
+
 function reset() {
   if (isRecognizing) return
   cancelRecording()
@@ -551,7 +636,9 @@ function reset() {
   previewCard.hidden = true
   audioPreview.hidden = true
   dropzone.hidden = false
+  generateOpenButton.hidden = false
   audioDropzone.hidden = false
+  hideGeneratedImage()
   recognizeButton.disabled = true
   transcribeButton.disabled = true
   resetButton.disabled = true
@@ -578,6 +665,37 @@ audioPlayer.addEventListener('loadedmetadata', () => {
   }
 })
 resetButton.addEventListener('click', reset)
+generateOpenButton.addEventListener('click', openGenerateDialog)
+generateCancelButton.addEventListener('click', () => generateDialog.close())
+generateDialog.addEventListener('cancel', (event) => {
+  if (generateSubmitButton.disabled) event.preventDefault()
+})
+generateForm.addEventListener('submit', async (event) => {
+  event.preventDefault()
+  const prompt = generatePrompt.value.trim()
+  if (!prompt || generateSubmitButton.disabled) return
+
+  generateSubmitButton.disabled = true
+  generateCancelButton.disabled = true
+  generatePrompt.disabled = true
+  generateError.hidden = true
+  generateSubmitButton.textContent = 'Wird generiert …'
+  try {
+    const file = await requestGeneratedImage(prompt)
+    setFile(file)
+    showGeneratedImage(file, prompt)
+    generatePrompt.value = ''
+    generateDialog.close()
+  } catch (error) {
+    generateError.textContent = error instanceof Error ? error.message : 'Das Bild konnte nicht generiert werden.'
+    generateError.hidden = false
+  } finally {
+    generateSubmitButton.disabled = false
+    generateCancelButton.disabled = false
+    generatePrompt.disabled = false
+    generateSubmitButton.textContent = 'Generieren'
+  }
+})
 imageModeButton.addEventListener('click', () => setMode('image'))
 audioModeButton.addEventListener('click', () => setMode('audio'))
 ocrEngineSelect.addEventListener('change', updateOcrPrivacyNote)
@@ -628,9 +746,10 @@ fetch('/api/health')
     if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) {
       throw new Error('Audio-Dienst nicht erreichbar')
     }
-    const health = await response.json() as { status?: string; paddleOcrAvailable?: boolean }
+    const health = await response.json() as { status?: string; paddleOcrAvailable?: boolean; imageGenerationAvailable?: boolean }
     if (health.status !== 'ready') throw new Error('Audio-Dienst nicht bereit')
     setPaddleOcrAvailability(Boolean(health.paddleOcrAvailable))
+    setImageGenerationAvailability(Boolean(health.imageGenerationAvailable))
     serviceStatus.textContent = health.paddleOcrAvailable
       ? 'Audio- & PaddleOCR-Dienst bereit'
       : 'Audio-Dienst bereit (PaddleOCR fehlt)'
@@ -638,7 +757,7 @@ fetch('/api/health')
   })
   .catch(() => {
     setPaddleOcrAvailability(false)
-    serviceStatus.textContent = 'API nicht gestartet (npm run dev:api)'
+    setImageGenerationAvailability(false)
     serviceDot.classList.add('is-offline')
   })
 

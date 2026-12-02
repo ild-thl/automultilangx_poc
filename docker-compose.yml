@@ -12,6 +12,7 @@ services:
       - .:/app
     environment:
       - WHISPER_MODEL=large-v3-turbo
+      - EDENAI_API_KEY=${EDENAI_API_KEY:-}
     restart: unless-stopped
 
   frontend:
