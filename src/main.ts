@@ -46,6 +46,7 @@ document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
             <select id="ocr-engine-select">
               <option value="tesseract">Tesseract (Browser, lokal)</option>
               <option value="paddle" id="paddle-engine-option">PaddleOCR (Server, lokal)</option>
+              <option value="gemma" id="gemma-engine-option">Gemma 4 (Eden AI, Cloud)</option>
             </select>
           </div>
           <div class="settings-row">
@@ -212,6 +213,7 @@ const ocrEngineSelect = document.querySelector<HTMLSelectElement>('#ocr-engine-s
 const languageSelect = document.querySelector<HTMLSelectElement>('#language-select')!
 const ocrPrivacyNote = document.querySelector<HTMLParagraphElement>('#ocr-privacy-note')!
 const paddleEngineOption = document.querySelector<HTMLOptionElement>('#paddle-engine-option')!
+const gemmaEngineOption = document.querySelector<HTMLOptionElement>('#gemma-engine-option')!
 
 const recordMicButton = document.querySelector<HTMLButtonElement>('#record-mic-button')!
 const recordingActiveBar = document.querySelector<HTMLDivElement>('#recording-active-bar')!
@@ -275,6 +277,7 @@ const LANGUAGE_NAMES: Record<string, string> = {
 }
 
 let paddleOcrAvailable = false
+let gemmaOcrAvailable = false
 const resultText = document.querySelector<HTMLTextAreaElement>('#result-text')!
 const resultStatus = document.querySelector<HTMLSpanElement>('#result-status')!
 const characterCount = document.querySelector<HTMLSpanElement>('#character-count')!
@@ -378,6 +381,9 @@ function updateOcrPrivacyNote() {
   if (ocrEngineSelect.value === 'paddle') {
     ocrPrivacyNote.textContent =
       'PaddleOCR: Das Bild wird an den lokalen API-Server (Port 8000) gesendet. Verarbeitung bleibt auf deinem Rechner.'
+  } else if (ocrEngineSelect.value === 'gemma') {
+    ocrPrivacyNote.textContent =
+      'Gemma 4: Das Bild wird zur Texterkennung über den API-Server an Eden AI (Cloud) gesendet.'
   } else {
     ocrPrivacyNote.textContent = 'Tesseract: Das Foto bleibt im Browser. Sprachdaten werden bei Bedarf geladen.'
   }
@@ -387,6 +393,16 @@ function setPaddleOcrAvailability(available: boolean) {
   paddleOcrAvailable = available
   paddleEngineOption.disabled = !available
   if (!available && ocrEngineSelect.value === 'paddle') {
+    ocrEngineSelect.value = 'tesseract'
+    updateOcrPrivacyNote()
+  }
+}
+
+function setGemmaOcrAvailability(available: boolean) {
+  gemmaOcrAvailable = available
+  gemmaEngineOption.disabled = !available
+  gemmaEngineOption.title = available ? '' : 'Gemma benötigt EDENAI_API_KEY auf dem Server.'
+  if (!available && ocrEngineSelect.value === 'gemma') {
     ocrEngineSelect.value = 'tesseract'
     updateOcrPrivacyNote()
   }
@@ -746,10 +762,16 @@ fetch('/api/health')
     if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) {
       throw new Error('Audio-Dienst nicht erreichbar')
     }
-    const health = await response.json() as { status?: string; paddleOcrAvailable?: boolean; imageGenerationAvailable?: boolean }
+    const health = await response.json() as {
+      status?: string
+      paddleOcrAvailable?: boolean
+      imageGenerationAvailable?: boolean
+      imageToTextAvailable?: boolean
+    }
     if (health.status !== 'ready') throw new Error('Audio-Dienst nicht bereit')
     setPaddleOcrAvailability(Boolean(health.paddleOcrAvailable))
     setImageGenerationAvailability(Boolean(health.imageGenerationAvailable))
+    setGemmaOcrAvailability(Boolean(health.imageToTextAvailable))
     serviceStatus.textContent = health.paddleOcrAvailable
       ? 'Audio- & PaddleOCR-Dienst bereit'
       : 'Audio-Dienst bereit (PaddleOCR fehlt)'
@@ -758,6 +780,7 @@ fetch('/api/health')
   .catch(() => {
     setPaddleOcrAvailability(false)
     setImageGenerationAvailability(false)
+    setGemmaOcrAvailability(false)
     serviceDot.classList.add('is-offline')
   })
 
@@ -845,6 +868,38 @@ async function recognizeWithPaddle(startedAt: number) {
   progressStatus.textContent = 'Fertig'
 }
 
+async function recognizeWithGemma(startedAt: number) {
+  if (!gemmaOcrAvailable) {
+    throw new Error('Gemma ist nicht verfügbar. Bitte setze EDENAI_API_KEY auf dem Server.')
+  }
+  progressWrap.classList.add('is-indeterminate')
+  progressStatus.textContent = 'Gemma 4 erkennt Text …'
+  progressPercent.textContent = ''
+
+  const formData = new FormData()
+  formData.append('file', selectedFile!)
+
+  const response = await fetch('/api/image-to-text', { method: 'POST', body: formData })
+  const result = await response.json() as { text?: string; detail?: string }
+  if (!response.ok) throw new Error(result.detail || 'Gemma ist fehlgeschlagen.')
+
+  resultText.value = result.text?.trim() ?? ''
+  updateCharacterCount()
+  if (resultText.value) {
+    const detected = detectClientLanguage(resultText.value)
+    resultStatus.textContent = `Erkennung abgeschlossen · Gemma 4 (${detected.name} erkannt)`
+  } else {
+    resultStatus.textContent = 'Kein Text gefunden · Gemma 4'
+  }
+  copyButton.disabled = !resultText.value
+  downloadButton.disabled = !resultText.value
+  showTimingMetrics(startedAt)
+  progressWrap.classList.remove('is-indeterminate')
+  progressBar.style.width = '100%'
+  progressPercent.textContent = '100%'
+  progressStatus.textContent = 'Fertig'
+}
+
 recognizeButton.addEventListener('click', async () => {
   if (!selectedFile || isRecognizing) return
   const startedAt = performance.now()
@@ -857,13 +912,18 @@ recognizeButton.addEventListener('click', async () => {
   progressWrap.hidden = false
   progressWrap.classList.remove('is-indeterminate')
   progressBar.style.width = '0%'
-  progressStatus.textContent = engine === 'paddle' ? 'PaddleOCR wird vorbereitet …' : 'Sprachmodell wird geladen …'
-  progressPercent.textContent = engine === 'paddle' ? '' : '0%'
+  progressStatus.textContent =
+    engine === 'paddle' ? 'PaddleOCR wird vorbereitet …'
+    : engine === 'gemma' ? 'Gemma 4 wird vorbereitet …'
+    : 'Sprachmodell wird geladen …'
+  progressPercent.textContent = engine === 'tesseract' ? '0%' : ''
   resultStatus.textContent = 'Erkennung läuft …'
 
   try {
     if (engine === 'paddle') {
       await recognizeWithPaddle(startedAt)
+    } else if (engine === 'gemma') {
+      await recognizeWithGemma(startedAt)
     } else {
       await recognizeWithTesseract(startedAt)
     }

@@ -1,6 +1,7 @@
 import base64
 import json
 import logging
+import mimetypes
 import os
 import tempfile
 import urllib.error
@@ -46,6 +47,13 @@ EDENAI_API_URL = "https://api.edenai.run/v3/universal-ai"
 EDENAI_API_KEY = os.getenv("EDENAI_API_KEY", "").strip()
 EDENAI_IMAGE_MODEL = os.getenv(
     "EDENAI_IMAGE_MODEL", "image/generation/ovhcloud/stable-diffusion-xl-base-v10"
+)
+EDENAI_CHAT_URL = "https://api.edenai.run/v3/chat/completions"
+EDENAI_VISION_MODEL = os.getenv("EDENAI_VISION_MODEL", "google/gemma-4-31b-it")
+IMAGE_TO_TEXT_PROMPT = (
+    "Transkribiere den gesamten Text in diesem Bild exakt und in Lesereihenfolge. "
+    "Gib ausschließlich den erkannten Text aus, ohne Erklärungen. "
+    "Wenn kein Text vorhanden ist, gib nichts aus."
 )
 MAX_PROMPT_LENGTH = 1000
 MAX_GENERATED_IMAGE_BYTES = 20 * 1024 * 1024
@@ -101,6 +109,7 @@ def health() -> dict[str, str | bool]:
         "model": _model_name or MODEL_SIZE,
         "paddleOcrAvailable": paddle_ocr.is_available(),
         "imageGenerationAvailable": bool(EDENAI_API_KEY),
+        "imageToTextAvailable": bool(EDENAI_API_KEY),
     }
 
 
@@ -159,6 +168,40 @@ def generate_image(prompt: str) -> tuple[bytes, str]:
         raise ValueError("Das generierte Bild hat eine ungültige Größe.")
     return image, _image_media_type(image)
 
+
+
+def recognize_text_with_vision(image: bytes, media_type: str) -> str:
+    data_url = f"data:{media_type};base64,{base64.b64encode(image).decode('ascii')}"
+    body = json.dumps(
+        {
+            "model": EDENAI_VISION_MODEL,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": IMAGE_TO_TEXT_PROMPT},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                }
+            ],
+        }
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        EDENAI_CHAT_URL,
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {EDENAI_API_KEY}",
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=180) as response:
+        result = json.load(response)
+    try:
+        content = result["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as error:
+        raise ValueError("Die Antwort enthält keinen Text.") from error
+    return content if isinstance(content, str) else ""
 
 
 @app.post("/api/ocr")
@@ -266,4 +309,34 @@ async def generate_image_endpoint(request: ImageGenerationRequest) -> Response:
         logger.exception("Image generation failed")
         raise HTTPException(status_code=502, detail="Das Bild konnte nicht generiert werden.") from error
     return Response(content=image, media_type=media_type, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/image-to-text")
+async def image_to_text(file: UploadFile = File(...)) -> dict[str, str]:
+    if not EDENAI_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Die Texterkennung mit Gemma ist nicht konfiguriert. Bitte setze die Umgebungsvariable EDENAI_API_KEY.",
+        )
+    filename = Path(file.filename or "image").name
+    if Path(filename).suffix.lower() not in IMAGE_SUFFIXES:
+        raise HTTPException(status_code=415, detail="Dieses Bildformat wird nicht unterstützt.")
+    media_type = mimetypes.guess_type(filename)[0]
+    if not media_type or not media_type.startswith("image/"):
+        raise HTTPException(status_code=415, detail="Dieses Bildformat wird nicht unterstützt.")
+
+    content = await file.read(MAX_IMAGE_BYTES + 1)
+    await file.close()
+    if len(content) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Das Bild darf höchstens 20 MB groß sein.")
+
+    try:
+        text = await run_in_threadpool(recognize_text_with_vision, content, media_type)
+    except (urllib.error.URLError, TimeoutError) as error:
+        logger.exception("Eden AI request failed")
+        raise HTTPException(status_code=502, detail="Die Texterkennung mit Gemma ist nicht erreichbar.") from error
+    except Exception as error:
+        logger.exception("Image-to-text failed")
+        raise HTTPException(status_code=502, detail="Gemma konnte den Text nicht erkennen.") from error
+    return {"text": text.strip()}
 
