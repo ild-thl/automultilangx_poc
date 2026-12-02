@@ -4,4 +4,4 @@ av>=11,<19
 python-multipart>=0.0.20,<1
 uvicorn[standard]>=0.34,<1
 paddleocr>=3.7,<4
-paddlepaddle>=3.3,<4
+paddlepaddle>=3.2.0,<4

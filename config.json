@@ -1,0 +1,9 @@
+{
+  "api_keys": {
+    "paddle_ocr": "DEIN_API_KEY_HIER",
+    "whisper": "DEIN_API_KEY_HIER"
+  },
+  "settings": {
+    "whisper_model": "large-v3-turbo"
+  }
+}
